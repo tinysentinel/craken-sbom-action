@@ -8,7 +8,7 @@ inputs:
     description: Product name in Craken, e.g. Gateway
     required: true
   version:
-    description: Release version, e.g. ${{ github.ref_name }}
+    description: Release version, usually the tag (github.ref_name)
     required: true
   token:
     description: Craken CI token (crk_…), from Settings → Organization → CI tokens. Keep it in a secret.
