@@ -1,0 +1,110 @@
+name: Craken SBOM
+description: Generate an SBOM with your build system's own tool and upload it to Craken.
+inputs:
+  build-system:
+    description: auto | generic (wolfboot, esp-idf and zephyr are coming)
+    default: auto
+  product:
+    description: Product name in Craken, e.g. Gateway
+    required: true
+  version:
+    description: Release version, e.g. ${{ github.ref_name }}
+    required: true
+  token:
+    description: Craken CI token (crk_…), from Settings → Organization → CI tokens. Keep it in a secret.
+    default: ''
+  path:
+    description: Directory to scan
+    default: .
+  # Production Craken. Both are public; the token decides the org. Override only for testing.
+  supabase-url:
+    description: Craken API URL
+    default: https://jdilrntjmgxcizrzirlg.supabase.co
+  publishable-key:
+    description: Craken publishable key
+    default: sb_publishable_zJve1sE7GggUEFomweW3vQ_8GnE4Dho
+  upload:
+    description: false generates and checks the SBOM without uploading it
+    default: 'true'
+outputs:
+  release-id:
+    description: Craken release id. Empty when upload is false or the release already had this SBOM format.
+    value: ${{ steps.upload.outputs.release-id }}
+runs:
+  using: composite
+  steps:
+    - name: Detect build system
+      id: detect
+      shell: bash
+      env:
+        BUILD_SYSTEM: ${{ inputs.build-system }}
+        SCAN_PATH: ${{ inputs.path }}
+        PRODUCT: ${{ inputs.product }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        bs=$BUILD_SYSTEM
+        if [ "$bs" = auto ]; then
+          cd "$SCAN_PATH"
+          if [ -f Makefile ] && grep -qE '^sbom:' Makefile; then bs=wolfboot
+          elif [ -f sdkconfig ] && [ -f CMakeLists.txt ] && grep -qE 'idf_component|project\(' CMakeLists.txt; then bs=esp-idf
+          elif [ -f west.yml ] || [ -f prj.conf ]; then bs=zephyr
+          else bs=generic
+          fi
+          echo "Detected build system: $bs (set the build-system input to override)"
+        fi
+        case "$bs" in
+          generic) ;;
+          wolfboot|esp-idf|zephyr)
+            echo "::error::build-system '$bs' is not supported yet. Set build-system: generic to scan with Syft."; exit 1 ;;
+          *) echo "::error::Unknown build-system '$bs'. Use auto or generic."; exit 1 ;;
+        esac
+        echo "build-system=$bs" >> "$GITHUB_OUTPUT"
+        echo "sbom=$RUNNER_TEMP/craken-sbom/sbom.json" >> "$GITHUB_OUTPUT"
+        mkdir -p "$RUNNER_TEMP/craken-sbom"
+        # Artifact names can't contain / and friends, and tags often do.
+        echo "artifact=sbom-$(printf '%s-%s' "$PRODUCT" "$VERSION" | tr -c 'A-Za-z0-9._-' '-')" >> "$GITHUB_OUTPUT"
+
+    # Each build system adds one step here that writes steps.detect.outputs.sbom.
+    - name: Generate SBOM (generic, Syft)
+      if: steps.detect.outputs.build-system == 'generic'
+      shell: bash
+      env:
+        SCAN_PATH: ${{ inputs.path }}
+        SBOM: ${{ steps.detect.outputs.sbom }}
+      run: |
+        set -euo pipefail
+        v=1.57.2
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64)   p=linux_amd64;  sum=ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b ;;
+          Linux-ARM64) p=linux_arm64;  sum=8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6 ;;
+          macOS-X64)   p=darwin_amd64; sum=73c6100bc43fbcc1c99aed3428d859c6289c4076be7e296dde7e427324c15908 ;;
+          macOS-ARM64) p=darwin_arm64; sum=38afbcc03a9d9afac2d7572432fd2c435e051e03930582ea90f4710ffb515224 ;;
+          *) echo "::error::No pinned Syft build for $RUNNER_OS $RUNNER_ARCH. Use a Linux or macOS runner."; exit 1 ;;
+        esac
+        dir="$RUNNER_TEMP/syft"
+        mkdir -p "$dir"
+        curl -sSfL -o "$dir/syft.tar.gz" "https://github.com/anchore/syft/releases/download/v$v/syft_${v}_$p.tar.gz"
+        echo "$sum  $dir/syft.tar.gz" | shasum -a 256 -c -
+        tar -xzf "$dir/syft.tar.gz" -C "$dir" syft
+        "$dir/syft" scan "dir:$SCAN_PATH" -o "cyclonedx-json=$SBOM" -q
+
+    - name: Upload SBOM to Craken
+      id: upload
+      shell: bash
+      env:
+        CRAKEN_TOKEN: ${{ inputs.token }}
+        CRAKEN_PRODUCT: ${{ inputs.product }}
+        CRAKEN_VERSION: ${{ inputs.version }}
+        CRAKEN_UPLOAD: ${{ inputs.upload }}
+        SUPABASE_URL: ${{ inputs.supabase-url }}
+        SUPABASE_PUBLISHABLE_KEY: ${{ inputs.publishable-key }}
+        SBOM: ${{ steps.detect.outputs.sbom }}
+      run: bash "$GITHUB_ACTION_PATH/upload.sh" "$SBOM"
+
+    - name: Keep SBOM as workflow artifact
+      if: always() && steps.detect.outputs.sbom != ''
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.detect.outputs.artifact }}
+        path: ${{ steps.detect.outputs.sbom }}
+        if-no-files-found: ignore
