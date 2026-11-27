@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       # ... your build ...
-      - uses: tinysentinel/craken-sbom-action@v0.1
+      - uses: tinysentinel/craken-sbom-action@v0.1.1
         with:
           product: Gateway
           version: ${{ github.ref_name }}
